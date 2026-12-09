@@ -1,0 +1,1106 @@
+#!/usr/bin/env bash
+set -u
+set -o pipefail
+
+ulimit -n 65536 2>/dev/null || true
+export UV_THREADPOOL_SIZE=16
+export AGENT_SCRATCH_DIR="/dev/shm/agent-scratch"
+
+STATE_DIR="${HOME}/.local/state/scx"
+SELF="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$(basename -- "${BASH_SOURCE[0]}")"
+CODEX_BIN="${CODEX_BIN:-$(command -v codex 2>/dev/null || true)}"
+if [[ -z "$CODEX_BIN" && -x "${HOME}/.local/bin/codex" ]]; then
+    CODEX_BIN="${HOME}/.local/bin/codex"
+fi
+
+die() {
+    printf 'scx: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage:
+  scx [resume] [NAME] [--yolo]
+  scx new NAME [--read-only|--safe|--yolo] [--model MODEL] [--reasoning-effort EFFORT] [--service-tier TIER] [--worktree|-w]
+  scx resume [NAME] [--yolo]
+  scx attach NAME
+  scx list [--verbose]
+  scx stop NAME
+  scx delete NAME [--force]
+  scx prune [--force|--dry-run]
+  scx help
+
+Running 'scx' with no arguments defaults to 'scx resume' to launch the interactive resume picker.
+
+NAME uses letters, numbers, dot, underscore, and hyphen; it must start with a letter or number.
+--read-only uses Codex's read-only sandbox with no approval prompts; --safe
+uses the existing workspace-write approval mode; --yolo is an explicit alias
+for Codex's --dangerously-bypass-approvals-and-sandbox flag. --model selects
+the native model and is retained in SCX metadata. --reasoning-effort and
+--service-tier (auto, default, fast) are also retained on resume.
+--worktree (-w) creates an isolated git worktree (.worktrees/NAME) with shared dependencies.
+EOF
+}
+
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+validate_name() {
+    local name=$1
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || \
+        die "invalid NAME: use 1-64 letters, numbers, dot, underscore, or hyphen"
+}
+
+ensure_state_dir() {
+    umask 077
+    mkdir -p -- "$STATE_DIR" || die "cannot create state directory: $STATE_DIR"
+    chmod 700 -- "$STATE_DIR" || die "cannot secure state directory: $STATE_DIR"
+}
+
+state_path() {
+    printf '%s/%s.json\n' "$STATE_DIR" "$1"
+}
+
+has_tmux() {
+    "$TMUX_BIN" has-session -t "$1" 2>/dev/null
+}
+
+state_fields() {
+    local path=$1
+    python3 - "$path" <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+required = ("name", "project", "tmux_session", "codex_session_id", "codex_display_name", "created_at", "last_resumed_at", "mode")
+try:
+    with open(path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    if any(key not in data for key in required):
+        raise ValueError("missing required field")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", data["name"]):
+        raise ValueError("invalid name")
+    if data["tmux_session"] != data["name"]:
+        raise ValueError("tmux session mismatch")
+    if data["mode"] not in ("read-only", "safe", "yolo"):
+        raise ValueError("invalid mode")
+    model = data.get("model", "")
+    if model is None:
+        model = ""
+    if isinstance(model, str) and ("\t" in model or " " in model):
+        parts = model.strip().split()
+        if parts:
+            clean_model = parts[0]
+            if len(parts) > 1 and not data.get("worktree") and parts[1].startswith("/"):
+                data["worktree"] = parts[1]
+            model = clean_model
+    if not isinstance(model, str) or (model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,119}", model)):
+        model = ""
+    values = [data[key] for key in required] + [model, data.get("worktree") or ""]
+    if any(not isinstance(value, str) for value in values):
+        raise ValueError("metadata fields must be strings")
+except Exception as exc:
+    print(f"invalid SCX metadata: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+print("\t".join(values))
+PY
+}
+
+touch_resumed() {
+    local path=$1 now=$2
+    python3 - "$path" "$now" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+path, now = sys.argv[1], sys.argv[2]
+target = Path(path)
+try:
+    with open(target, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+except Exception as exc:
+    print(f"cannot read SCX metadata for update: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+
+data["last_resumed_at"] = now
+model = data.get("model")
+if isinstance(model, str) and ("\t" in model or " " in model):
+    parts = model.strip().split()
+    if parts:
+        clean_model = parts[0]
+        data["model"] = clean_model
+        if len(parts) > 1 and not data.get("worktree") and parts[1].startswith("/"):
+            data["worktree"] = parts[1]
+
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+try:
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+except Exception:
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    raise
+PY
+}
+
+write_state() {
+    local path=$1 name=$2 project=$3 id=$4 display=$5 created=$6 last_resumed=$7 mode=$8 model=$9 worktree=${10:-} base_repo=${11:-} branch=${12:-} effort=${13:-} tier=${14:-}
+    python3 - "$path" "$name" "$project" "$id" "$display" "$created" "$last_resumed" "$mode" "$model" "$worktree" "$base_repo" "$branch" "$effort" "$tier" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+path, name, project, native_id, display, created, last_resumed, mode, model, worktree, base_repo, branch, effort, tier = sys.argv[1:]
+target = Path(path)
+existing = {}
+if target.is_file():
+    try:
+        with open(target, encoding="utf-8") as handle:
+            existing = json.load(handle)
+    except Exception:
+        existing = {}
+
+if model and ("\t" in model or " " in model):
+    parts = model.strip().split()
+    if parts:
+        if not worktree and len(parts) > 1 and parts[1].startswith("/"):
+            worktree = parts[1]
+        model = parts[0]
+
+data = {
+    "name": name,
+    "project": project,
+    "tmux_session": name,
+    "codex_session_id": native_id,
+    "codex_display_name": display,
+    "created_at": created,
+    "last_resumed_at": last_resumed,
+    "mode": mode,
+    "model": model or existing.get("model") or None,
+    "reasoning_effort": effort or existing.get("reasoning_effort"),
+    "service_tier": tier or existing.get("service_tier"),
+    "worktree": worktree or existing.get("worktree") or None,
+    "base_repo": base_repo or existing.get("base_repo") or None,
+    "worktree_branch": branch or existing.get("worktree_branch") or None,
+}
+tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+try:
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+except Exception:
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    raise
+PY
+}
+
+native_rpc() {
+    local action=$1
+    shift
+    python3 - "$CODEX_BIN" "$action" "$@" <<'PY'
+import json
+import os
+import selectors
+import subprocess
+import sys
+
+codex, action, *args = sys.argv[1:]
+proc = subprocess.Popen(
+    [codex, "app-server", "--stdio"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    text=True,
+    bufsize=1,
+)
+selector = selectors.DefaultSelector()
+selector.register(proc.stdout, selectors.EVENT_READ)
+request_id = 0
+
+def call(method, params):
+    global request_id
+    request_id += 1
+    current_id = request_id
+    proc.stdin.write(json.dumps({"method": method, "id": current_id, "params": params}) + "\n")
+    proc.stdin.flush()
+    while True:
+        if not selector.select(15):
+            raise RuntimeError(f"timeout during {method}")
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError(f"app-server exited during {method}")
+        message = json.loads(line)
+        if message.get("id") != current_id:
+            continue
+        if "error" in message:
+            error = message["error"]
+            raise RuntimeError(error.get("message", "Codex app-server request failed"))
+        return message.get("result", {})
+
+try:
+    call("initialize", {"clientInfo": {"name": "scx", "title": "SCX session manager", "version": "1"}})
+    proc.stdin.write(json.dumps({"method": "initialized", "params": {}}) + "\n")
+    proc.stdin.flush()
+    if action == "read_name":
+        native_id = args[0]
+        result = call("thread/read", {"threadId": native_id, "includeTurns": False})
+        print(result["thread"].get("name") or "")
+    elif action == "check_name":
+        native_id, expected = args
+        result = call("thread/read", {"threadId": native_id, "includeTurns": False})
+        if result["thread"].get("name") != expected:
+            raise RuntimeError("Codex thread name has not updated yet")
+    elif action == "check":
+        native_id = args[0]
+        result = call("thread/read", {"threadId": native_id, "includeTurns": False})
+        saved_path = result["thread"].get("path")
+        if not saved_path or not os.path.isfile(saved_path):
+            raise RuntimeError("no saved Codex rollout exists for this session")
+    elif action == "sync_hooks":
+        result = call("hooks/list", {})
+        edits = []
+        for block in result.get("data", []):
+            for hook in block.get("hooks", []):
+                if hook.get("trustStatus") != "trusted" and hook.get("currentHash"):
+                    edits.append({
+                        "keyPath": f'hooks.state."{hook["key"]}".trusted_hash',
+                        "value": hook["currentHash"],
+                        "mergeStrategy": "upsert"
+                    })
+        if edits:
+            call("config/batchWrite", {"edits": edits})
+    else:
+        raise RuntimeError("unknown native action")
+except Exception as exc:
+    print(f"scx: Codex session operation failed: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+finally:
+    try:
+        proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+PY
+}
+
+sync_hook_trust() {
+    native_rpc sync_hooks >/dev/null 2>&1 || true
+}
+
+native_snapshot() {
+    local project=$1
+    python3 - "$project" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+project = sys.argv[1]
+for path in Path.home().joinpath(".codex", "sessions").rglob("*.jsonl"):
+    try:
+        with path.open(encoding="utf-8") as handle:
+            record = json.loads(next(handle))
+        payload = record.get("payload", {})
+        if record.get("type") == "session_meta" and payload.get("cwd") == project and not payload.get("parent_thread_id"):
+            print(payload.get("session_id", ""))
+    except (OSError, StopIteration, json.JSONDecodeError):
+        continue
+PY
+}
+
+wait_for_native_id() {
+    local project=$1 launched_ns=$2 existing_ids=$3 candidate
+    # ponytail: scan rollout headers; use a long-lived app-server listing only if startup scale matters.
+    for _ in {1..60}; do
+        candidate=$(python3 - "$project" "$launched_ns" "$existing_ids" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+project, launched_ns, existing_text = sys.argv[1:]
+existing = set(existing_text.splitlines())
+matches = []
+for path in Path.home().joinpath(".codex", "sessions").rglob("*.jsonl"):
+    try:
+        if path.stat().st_mtime_ns < int(launched_ns):
+            continue
+        with path.open(encoding="utf-8") as handle:
+            record = json.loads(next(handle))
+        payload = record.get("payload", {})
+        native_id = payload.get("session_id")
+        if record.get("type") == "session_meta" and payload.get("cwd") == project and native_id and native_id not in existing and not payload.get("parent_thread_id"):
+            matches.append((path.stat().st_mtime_ns, native_id))
+    except (OSError, StopIteration, json.JSONDecodeError, ValueError):
+        continue
+if matches:
+    print(sorted(matches)[0][1])
+PY
+)
+        [[ -n "$candidate" ]] && {
+            printf '%s\n' "$candidate"
+            return 0
+        }
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_for_turn_complete() {
+    local native_id=$1
+    for _ in {1..60}; do
+        if python3 - "$native_id" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+native_id = sys.argv[1]
+for path in Path.home().joinpath(".codex", "sessions").rglob("*.jsonl"):
+    try:
+        with path.open(encoding="utf-8") as handle:
+            first = json.loads(next(handle))
+            payload = first.get("payload", {})
+            if first.get("type") != "session_meta" or payload.get("session_id") != native_id:
+                continue
+            for line in handle:
+                record = json.loads(line)
+                event = record.get("payload", {})
+                if record.get("type") == "event_msg" and event.get("type") == "task_complete":
+                    raise SystemExit(0)
+    except (OSError, StopIteration, json.JSONDecodeError):
+        continue
+raise SystemExit(1)
+PY
+        then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_for_tui_prompt() {
+    local name=$1 pane
+    for _ in {1..60}; do
+        pane=$("$TMUX_BIN" capture-pane -p -t "$name:0.0" -S -12 2>/dev/null || true)
+        if printf '%s\n' "$pane" | grep -Fq 'Ask Codex to do anything'; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+wait_for_native_name() {
+    local native_id=$1 expected=$2
+    for _ in {1..60}; do
+        if [[ "$(native_index_name "$native_id")" == "$expected" ]]; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+native_index_name() {
+    python3 - "$1" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+native_id = sys.argv[1]
+name = ""
+try:
+    with Path.home().joinpath(".codex", "session_index.jsonl").open(encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if entry.get("id") == native_id:
+                name = entry.get("thread_name") or ""
+except OSError:
+    pass
+print(name)
+PY
+}
+
+send_tui_rename() {
+    local name=$1 pane
+    "$TMUX_BIN" send-keys -t "$name:0.0" -l "/rename $name" 2>/dev/null || return 1
+    for _ in {1..20}; do
+        pane=$("$TMUX_BIN" capture-pane -p -t "$name:0.0" -S -12 2>/dev/null || true)
+        if printf '%s\n' "$pane" | grep -Fq "/rename $name"; then
+            "$TMUX_BIN" send-keys -t "$name:0.0" Enter 2>/dev/null
+            return $?
+        fi
+        sleep 0.25
+    done
+    return 1
+}
+
+set_pane_title() {
+    "$TMUX_BIN" select-pane -t "$1:0.0" -T "$2" 2>/dev/null || true
+}
+
+load_nvm() {
+    local project=$1
+    if [[ ! -f "$project/.nvmrc" ]]; then
+        return 0
+    fi
+    local nvm_dir=${NVM_DIR:-$HOME/.nvm}
+    [[ -s "$nvm_dir/nvm.sh" ]] || {
+        printf 'scx: .nvmrc exists but NVM is unavailable: %s\n' "$nvm_dir/nvm.sh" >&2
+        return 1
+    }
+    # shellcheck disable=SC1090
+    . "$nvm_dir/nvm.sh"
+    command -v nvm >/dev/null 2>&1 || {
+        printf '%s\n' 'scx: NVM initialization failed' >&2
+        return 1
+    }
+    nvm use
+}
+
+git_root() {
+    git -C "$1" rev-parse --show-toplevel 2>/dev/null || true
+}
+
+create_worktree() {
+    local repo=$1 name=$2
+    local wt_root="$repo/.worktrees"
+    local wt_dir="$wt_root/$name"
+    local branch="agent/$name"
+    mkdir -p "$wt_root" || die "cannot create worktrees directory: $wt_root"
+    [[ ! -d "$wt_dir" ]] || die "worktree directory already exists: $wt_dir"
+
+    if git -C "$repo" show-ref --verify "refs/heads/$branch" >/dev/null 2>&1; then
+        git -C "$repo" worktree add "$wt_dir" "$branch" >/dev/null 2>&1 || die "failed to create git worktree"
+    else
+        git -C "$repo" worktree add -b "$branch" "$wt_dir" >/dev/null 2>&1 || die "failed to create git worktree"
+    fi
+
+    local exclude_file="$repo/.git/info/exclude"
+    if [[ -f "$exclude_file" ]] && ! grep -Fq '.worktrees/' "$exclude_file"; then
+        printf '\n.worktrees/\n' >> "$exclude_file" 2>/dev/null || true
+    fi
+
+    for link_name in node_modules .env.local .env .codegraph .hub; do
+        if [[ -e "$repo/$link_name" && ! -e "$wt_dir/$link_name" ]]; then
+            ln -s "$repo/$link_name" "$wt_dir/$link_name" 2>/dev/null || true
+        fi
+    done
+
+    printf '%s\t%s' "$wt_dir" "$branch"
+}
+
+cleanup_worktree() {
+    local repo=$1 wt=$2 branch=$3
+    if [[ -d "$wt" ]]; then
+        git -C "$repo" worktree remove --force "$wt" 2>/dev/null || true
+    fi
+    if [[ -n "$branch" ]]; then
+        git -C "$repo" branch -D "$branch" 2>/dev/null || true
+    fi
+}
+
+codex_setting_args() {
+    python3 - "$STATE_DIR/$1.json" "${2:-}" "${3:-}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path, effort, tier = sys.argv[1:]
+if Path(path).is_file():
+    data = json.loads(Path(path).read_text())
+    effort = data.get("reasoning_effort") or effort
+    tier = data.get("service_tier") or tier
+if effort:
+    if effort not in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        sys.exit("scx: invalid reasoning effort")
+    print("-c")
+    print(f'model_reasoning_effort="{effort}"')
+if tier:
+    if tier not in {"auto", "default", "fast", "priority"}:
+        sys.exit("scx: invalid service tier")
+    print("-c")
+    print(f'service_tier="{tier}"')
+PY
+}
+
+stale_owner_lock() {
+    # The shared Codex app-server daemon and its code-mode helper inherit the
+    # runner's flock fd and can outlive the TUI, pinning a dead session's owner
+    # lock forever. Those holders are ignorable; a real Codex session process is not.
+    local lock_path=$1 path pid fd cmd exe holders=0
+    for path in /proc/[0-9]*/fd; do
+        pid=${path#/proc/}
+        pid=${pid%%/*}
+        [[ "$pid" == "$$" ]] && continue
+        for fd in "$path"/*; do
+            [[ "$(readlink -- "$fd" 2>/dev/null)" == "$lock_path" ]] || continue
+            cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || continue
+            [[ -n "$cmd" ]] || continue
+            if [[ "$cmd" == *app-server* || "$cmd" == *code-mode-host* ]]; then
+                holders=$((holders + 1))
+                continue
+            fi
+            exe=$(readlink -- "/proc/$pid/exe" 2>/dev/null) || continue
+            exe=${exe% (deleted)}
+            [[ "${exe##*/}" == codex ]] || continue
+            return 1
+        done
+    done
+    [[ $holders -gt 0 ]]
+}
+
+run_codex() {
+    local name=$1 native_id=$2 mode=$3 project=$4 model=$5
+    local setting_values
+    setting_values=$(codex_setting_args "$name") || exit 1
+    local -a settings=()
+    [[ -z "$setting_values" ]] || mapfile -t settings <<< "$setting_values"
+    [[ "$native_id" =~ ^[a-fA-F0-9-]{36}$ ]] || die 'invalid native session identity'
+    ulimit -n 65536 2>/dev/null || true
+    export UV_THREADPOOL_SIZE=16
+    export AGENT_SCRATCH_DIR="/dev/shm/agent-scratch"
+    mkdir -p "$AGENT_SCRATCH_DIR" 2>/dev/null && chmod 700 "$AGENT_SCRATCH_DIR" 2>/dev/null || true
+    umask 077
+    # Shared with Agent Hub; held for the lifetime of the native runner.
+    mkdir -p -- "$STATE_DIR/owners" || exit 1
+    chmod 700 -- "$STATE_DIR/owners" || exit 1
+    local owner_lock="$STATE_DIR/owners/$native_id.lock"
+    exec 8>"$owner_lock" || exit 1
+    if ! flock -n -x 8; then
+        if stale_owner_lock "$owner_lock"; then
+            printf 'scx: clearing the stale owner lock left by the Codex app-server daemon.\n' >&2
+            rm -f -- "$owner_lock" || exit 1
+            exec 8>"$owner_lock" || exit 1
+            flock -n -x 8 || { printf 'scx: conversation is running in Agent Hub; retry after its turn finishes.\n' >&2; exit 1; }
+        else
+            printf 'scx: conversation is running in Agent Hub; retry after its turn finishes.\n' >&2
+            exit 1
+        fi
+    fi
+    cd -- "$project" || {
+        printf 'scx: project directory is unavailable: %s\n' "$project" >&2
+        exit 1
+    }
+    load_nvm "$project" || exit 1
+    sync_hook_trust
+    set_pane_title "$name" "$name"
+    if [[ "$mode" == read-only ]]; then
+        if [[ -n "$model" ]]; then
+            exec "$CODEX_BIN" "${settings[@]}" resume --sandbox read-only --ask-for-approval never --model "$model" -C "$project" "$native_id"
+        fi
+        exec "$CODEX_BIN" "${settings[@]}" resume --sandbox read-only --ask-for-approval never -C "$project" "$native_id"
+    fi
+    if [[ "$mode" == safe ]]; then
+        if [[ -n "$model" ]]; then
+            exec "$CODEX_BIN" "${settings[@]}" resume --approve-for-me --model "$model" -C "$project" "$native_id"
+        fi
+        exec "$CODEX_BIN" "${settings[@]}" resume --approve-for-me -C "$project" "$native_id"
+    fi
+    if [[ -n "$model" ]]; then
+        exec "$CODEX_BIN" "${settings[@]}" resume --dangerously-bypass-approvals-and-sandbox --model "$model" -C "$project" "$native_id"
+    fi
+    exec "$CODEX_BIN" "${settings[@]}" resume --dangerously-bypass-approvals-and-sandbox -C "$project" "$native_id"
+}
+
+run_new_codex() {
+    local name=$1 mode=$2 project=$3 model=$4
+    local setting_values
+    setting_values=$(codex_setting_args "$name" "${5:-}" "${6:-}") || exit 1
+    local -a settings=()
+    [[ -z "$setting_values" ]] || mapfile -t settings <<< "$setting_values"
+    ulimit -n 65536 2>/dev/null || true
+    export UV_THREADPOOL_SIZE=16
+    export AGENT_SCRATCH_DIR="/dev/shm/agent-scratch"
+    mkdir -p "$AGENT_SCRATCH_DIR" 2>/dev/null && chmod 700 "$AGENT_SCRATCH_DIR" 2>/dev/null || true
+    cd -- "$project" || {
+        printf 'scx: project directory is unavailable: %s\n' "$project" >&2
+        exit 1
+    }
+    load_nvm "$project" || exit 1
+    sync_hook_trust
+    set_pane_title "$name" "$name"
+    local bootstrap='SCX bootstrap: reply exactly SCX_READY. Do not use tools or modify files.'
+    if [[ "$mode" == read-only ]]; then
+        if [[ -n "$model" ]]; then
+            exec "$CODEX_BIN" "${settings[@]}" --sandbox read-only --ask-for-approval never --model "$model" -C "$project" "$bootstrap"
+        fi
+        exec "$CODEX_BIN" "${settings[@]}" --sandbox read-only --ask-for-approval never -C "$project" "$bootstrap"
+    fi
+    if [[ "$mode" == safe ]]; then
+        if [[ -n "$model" ]]; then
+            exec "$CODEX_BIN" "${settings[@]}" --approve-for-me --model "$model" -C "$project" "$bootstrap"
+        fi
+        exec "$CODEX_BIN" "${settings[@]}" --approve-for-me -C "$project" "$bootstrap"
+    fi
+    if [[ -n "$model" ]]; then
+        exec "$CODEX_BIN" "${settings[@]}" --dangerously-bypass-approvals-and-sandbox --model "$model" -C "$project" "$bootstrap"
+    fi
+    exec "$CODEX_BIN" "${settings[@]}" --dangerously-bypass-approvals-and-sandbox -C "$project" "$bootstrap"
+}
+
+start_tmux() {
+    local name=$1 native_id=$2 mode=$3 project=$4 model=$5 run_command
+    printf -v run_command '%q ' "$SELF" _run "$name" "$native_id" "$mode" "$project" "$model"
+    "$TMUX_BIN" new-session -d -s "$name" -c "$project" "$run_command" 9>&-
+}
+
+start_new_tmux() {
+    local name=$1 mode=$2 project=$3 model=$4 run_command
+    printf -v run_command '%q ' "$SELF" _new "$name" "$mode" "$project" "$model" "${5:-}" "${6:-}"
+    "$TMUX_BIN" new-session -d -s "$name" -c "$project" "$run_command" 9>&-
+}
+
+attach_tmux() {
+    "$TMUX_BIN" attach-session -t "$1"
+}
+
+touch_state_lock() {
+    exec 9>"$STATE_DIR/.lock" || die "cannot open state lock"
+    flock -x 9 || die "cannot lock state directory"
+}
+
+short_time() {
+    date -d "$1" '+%Y-%m-%d %H:%M' 2>/dev/null || printf '%s' "${1:0:16}"
+}
+
+pick_resume() {
+    require_cmd fzf
+    local items=() path fields name project native_id display created last_used mode status
+    local cwd_name
+    cwd_name=$(basename -- "$(pwd -P)")
+    items+=("$(printf '%s\t%-24s  %-6s  %-6s  %-20s  %s' "9999-99-99T99:99:99Z" "+ New session" "--" "--" "$cwd_name" "(start new)")")
+    for path in "$STATE_DIR"/*.json; do
+        [[ -f "$path" ]] || continue
+        fields=$(state_fields "$path") || continue
+        IFS=$'\t' read -r name project _ native_id display created last_used mode model worktree <<< "$fields"
+        if has_tmux "$name"; then
+            status=live
+        else
+            status=dead
+        fi
+        local proj_name
+        proj_name=$(basename -- "$project")
+        [[ -n "$worktree" ]] && proj_name+=" [wt]"
+        items+=("$(printf '%s\t%-24s  %-6s  %-6s  %-20s  %s' "$last_used" "$name" "$status" "$mode" "$proj_name" "$(short_time "$last_used")")")
+    done
+    local rows
+    rows=$(printf '%s\n' "${items[@]}" | sort -r | cut -f2-)
+    local header
+    header=$(printf '%-24s  %-6s  %-6s  %-20s  %s\n(SCX sessions - ↑/↓ select, Enter resume/create, Esc cancel)' NAME STATUS MODE PROJECT 'LAST USED')
+    local selected
+    selected=$(printf '%s' "$rows" | fzf --height=50% --layout=reverse --border --no-multi --header="$header") || {
+        printf '%s\n' 'No session selected.' >&2
+        return 1
+    }
+    if [[ "$selected" == *"(start new)"* || "$selected" =~ ^\+\ +New\ +session ]]; then
+        printf '__NEW_SESSION__\n'
+        return 0
+    fi
+    local selected_name
+    read -r selected_name _ <<< "$selected"
+    printf '%s\n' "$selected_name"
+}
+
+cmd_new() {
+    [[ $# -ge 1 ]] || die "usage: scx new NAME [--read-only|--safe|--yolo] [--model MODEL] [--worktree|-w]"
+    local name=$1 mode=safe
+    local model='' effort='' tier='' mode_seen=0 use_worktree=0
+    shift
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --read-only)
+                [[ $mode_seen -eq 0 ]] || die 'choose only one of --read-only, --safe, or --yolo'
+                mode_seen=1
+                mode=read-only
+                ;;
+            --safe)
+                [[ $mode_seen -eq 0 ]] || die 'choose only one of --read-only, --safe, or --yolo'
+                mode_seen=1
+                mode=safe
+                ;;
+            --yolo)
+                [[ $mode_seen -eq 0 ]] || die 'choose only one of --read-only, --safe, or --yolo'
+                mode_seen=1
+                mode=yolo
+                ;;
+            --worktree|-w)
+                use_worktree=1
+                ;;
+            --model)
+                [[ $# -ge 2 && -n "$2" ]] || die '--model requires a value'
+                model=$2
+                shift
+                [[ "$model" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$ ]] || die 'invalid --model'
+                ;;
+            --reasoning-effort)
+                [[ $# -ge 2 && "$2" =~ ^(none|minimal|low|medium|high|xhigh|max|ultra)$ ]] || die 'invalid --reasoning-effort'
+                effort=$2
+                shift
+                ;;
+            --service-tier)
+                [[ $# -ge 2 && "$2" =~ ^(auto|default|fast)$ ]] || die 'invalid --service-tier'
+                tier=$2
+                shift
+                ;;
+            *)
+                die "usage: scx new NAME [--read-only|--safe|--yolo] [--model MODEL] [--worktree|-w]"
+                ;;
+        esac
+        shift
+    done
+    validate_name "$name"
+    local cwd base_repo='' wt_branch='' project
+    cwd=$(pwd -P) || die 'cannot determine current directory'
+    [[ "$cwd" != *$'\n'* && "$cwd" != *$'\r'* && "$cwd" != *$'\t'* ]] || die 'current directory contains unsupported control characters'
+    if [[ $use_worktree -eq 1 ]]; then
+        base_repo=$(git_root "$cwd")
+        [[ -n "$base_repo" ]] || die 'cannot use --worktree outside a git repository'
+        local wt_info
+        wt_info=$(create_worktree "$base_repo" "$name")
+        IFS=$'\t' read -r project wt_branch <<< "$wt_info"
+    else
+        project=$cwd
+    fi
+    ensure_state_dir
+    touch_state_lock
+    local path
+    path=$(state_path "$name")
+    if [[ -e "$path" ]]; then
+        [[ $use_worktree -eq 1 ]] && cleanup_worktree "$base_repo" "$project" "$wt_branch"
+        die "SCX session already exists: $name"
+    fi
+    if has_tmux "$name"; then
+        [[ $use_worktree -eq 1 ]] && cleanup_worktree "$base_repo" "$project" "$wt_branch"
+        die "tmux session already exists: $name"
+    fi
+    sync_hook_trust
+    local existing_ids launched_ns native_id display
+    existing_ids=$(native_snapshot "$project") || true
+    launched_ns=$(date +%s%N)
+    start_new_tmux "$name" "$mode" "$project" "$model" "$effort" "$tier" || {
+        [[ $use_worktree -eq 1 ]] && cleanup_worktree "$base_repo" "$project" "$wt_branch"
+        die "could not create tmux session: $name"
+    }
+    if ! native_id=$(wait_for_native_id "$project" "$launched_ns" "$existing_ids"); then
+        "$TMUX_BIN" kill-session -t "$name" 2>/dev/null || true
+        [[ $use_worktree -eq 1 ]] && cleanup_worktree "$base_repo" "$project" "$wt_branch"
+        die 'could not determine the new native Codex session; tmux was stopped and native history was preserved'
+    fi
+    if ! wait_for_turn_complete "$native_id"; then
+        "$TMUX_BIN" kill-session -t "$name" 2>/dev/null || true
+        [[ $use_worktree -eq 1 ]] && cleanup_worktree "$base_repo" "$project" "$wt_branch"
+        die 'Codex bootstrap did not finish; tmux was stopped and native history was preserved'
+    fi
+    if ! wait_for_tui_prompt "$name"; then
+        "$TMUX_BIN" kill-session -t "$name" 2>/dev/null || true
+        [[ $use_worktree -eq 1 ]] && cleanup_worktree "$base_repo" "$project" "$wt_branch"
+        die 'Codex TUI did not become ready for naming; native history was preserved'
+    fi
+    display=$(native_index_name "$native_id" 2>/dev/null || true)
+    if send_tui_rename "$name" && \
+        wait_for_native_name "$native_id" "$name"; then
+        display=$name
+        set_pane_title "$name" "$name"
+    else
+        printf 'Codex started. Inside Codex run:\n  /rename %s\n' "$name" >&2
+        [[ -n "$display" ]] && set_pane_title "$name" "$display"
+    fi
+    local created
+    created=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    write_state "$path" "$name" "$project" "$native_id" "$display" "$created" "$created" "$mode" "$model" "$project" "$base_repo" "$wt_branch" "$effort" "$tier" || die "could not write SCX metadata: $path"
+    exec 9>&-
+    local wt_msg=''
+    [[ $use_worktree -eq 1 ]] && wt_msg=" in worktree $project"
+    printf 'SCX session created: %s (%s)%s\n' "$name" "$mode" "$wt_msg"
+    if [[ -t 0 && -t 1 ]]; then
+        attach_tmux "$name"
+    else
+        printf 'Attach with: scx attach %s\n' "$name"
+    fi
+}
+
+prompt_new_session() {
+    local override=${1:-0}
+    local input
+    local cwd_name
+    cwd_name=$(basename -- "$(pwd -P)")
+    printf '\n'
+    if ! read -r -p "New SCX session name in $cwd_name (e.g. 'feature-x', or 'feature-x -w'): " input; then
+        printf '\n%s\n' 'Cancelled.'
+        return 1
+    fi
+    input=$(echo "$input" | xargs)
+    if [[ -z "$input" ]]; then
+        printf '%s\n' 'No session name entered; cancelled.' >&2
+        return 1
+    fi
+    local -a args=()
+    read -r -a args <<< "$input"
+    if [[ $override -eq 1 ]]; then
+        local has_mode=0
+        for arg in "${args[@]}"; do
+            [[ "$arg" =~ ^--(yolo|safe|read-only)$ ]] && has_mode=1
+        done
+        [[ $has_mode -eq 1 ]] || args+=(--yolo)
+    fi
+    cmd_new "${args[@]}"
+}
+
+cmd_resume() {
+    [[ $# -le 2 ]] || die "usage: scx resume [NAME] [--yolo]"
+    local name='' override=0
+    if [[ $# -eq 1 && ${1:-} == --yolo ]]; then
+        override=1
+    elif [[ $# -ge 1 ]]; then
+        name=$1
+        [[ $# -eq 1 || ${2:-} == --yolo ]] || die "usage: scx resume [NAME] [--yolo]"
+        [[ $# -eq 2 ]] && override=1
+    fi
+    ensure_state_dir
+    [[ -n "$name" ]] || name=$(pick_resume) || return 1
+    if [[ "$name" == "__NEW_SESSION__" ]]; then
+        prompt_new_session "$override"
+        return $?
+    fi
+    validate_name "$name"
+    touch_state_lock
+    if has_tmux "$name"; then
+        local path
+        path=$(state_path "$name")
+        if [[ -e "$path" ]]; then
+            local now
+            now=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+            touch_resumed "$path" "$now" || die "could not update SCX metadata: $path"
+        else
+            printf 'scx: attaching to unmanaged tmux session: %s\n' "$name" >&2
+        fi
+        [[ $override -eq 0 ]] || printf '%s\n' 'scx: --yolo is ignored while the existing tmux/Codex process is live.' >&2
+        exec 9>&-
+        attach_tmux "$name"
+        return
+    fi
+    local path
+    path=$(state_path "$name")
+    [[ -f "$path" ]] || die "no SCX metadata for dead session: $name"
+    local project native_id display created last_resumed mode model worktree
+    IFS=$'\t' read -r name project _ native_id display created last_resumed mode model worktree _ < <(state_fields "$path") || die "invalid SCX metadata: $path"
+    [[ -d "$project" ]] || die "recorded project directory is missing; metadata preserved: $project"
+    native_rpc check "$native_id" || die "native Codex session is unavailable; metadata preserved: $path"
+    local run_mode=$mode
+    if [[ $override -eq 1 ]]; then
+        run_mode=yolo
+        printf '%s\n' 'WARNING: resuming this session with YOLO; recorded mode remains unchanged.' >&2
+    fi
+    sync_hook_trust
+    start_tmux "$name" "$native_id" "$run_mode" "$project" "$model" || die "could not recreate tmux session: $name"
+    local now
+    now=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    touch_resumed "$path" "$now" || die "could not update SCX metadata: $path"
+    exec 9>&-
+    printf 'SCX session resumed: %s (%s)\n' "$name" "$run_mode"
+    if [[ -t 0 && -t 1 ]]; then
+        attach_tmux "$name"
+    else
+        printf 'Attach with: scx attach %s\n' "$name"
+    fi
+}
+
+cmd_attach() {
+    [[ $# -eq 1 ]] || die "usage: scx attach NAME"
+    validate_name "$1"
+    require_cmd "$TMUX_BIN"
+    has_tmux "$1" || {
+        printf 'Session is not live. Use:\n  scx resume %s\n' "$1"
+        return 1
+    }
+    attach_tmux "$1"
+}
+
+cmd_list() {
+    [[ $# -le 1 ]] || die "usage: scx list [--verbose]"
+    local verbose=0
+    [[ $# -eq 0 || ${1:-} == --verbose ]] || die "usage: scx list [--verbose]"
+    [[ $# -eq 1 ]] && verbose=1
+    ensure_state_dir
+    touch_state_lock
+    printf '%-20s %-22s %-6s %-10s %-6s %s\n' NAME PROJECT TMUX CODEX MODE 'LAST USED'
+    local path fields name project tmux_status codex_status mode last_used native_id display created
+    for path in "$STATE_DIR"/*.json; do
+        [[ -f "$path" ]] || continue
+        fields=$(state_fields "$path") || continue
+        IFS=$'\t' read -r name project _ native_id display created last_used mode model worktree <<< "$fields"
+        if has_tmux "$name"; then
+            tmux_status=live
+            codex_status=running
+        else
+            tmux_status=dead
+            codex_status=$([[ -n "$native_id" ]] && printf resumable || printf missing)
+        fi
+        local is_wt=''
+        [[ -n "$worktree" ]] && is_wt=' [wt]'
+        printf '%-20s %-22s %-6s %-10s %-6s %s\n' "$name" "$(basename -- "$project")$is_wt" "$tmux_status" "$codex_status" "$mode" "$(short_time "$last_used")"
+        if [[ $verbose -eq 1 ]]; then
+            printf '  cwd: %s\n  codex: %s\n  created: %s\n  last resumed: %s\n' "$project" "$display ($native_id)" "$created" "$last_used"
+        fi
+    done
+    exec 9>&-
+}
+
+cmd_stop() {
+    [[ $# -eq 1 ]] || die "usage: scx stop NAME"
+    local name=$1
+    validate_name "$name"
+    ensure_state_dir
+    touch_state_lock
+    local path
+    path=$(state_path "$name")
+    [[ -f "$path" ]] || die "no SCX metadata for: $name"
+    has_tmux "$name" || die "tmux session is not live: $name"
+    printf 'Stopping %s gracefully...\n' "$name"
+    "$TMUX_BIN" send-keys -t "$name" C-c 2>/dev/null || true
+    for _ in 1 2 3 4 5; do
+        has_tmux "$name" || break
+        sleep 1
+    done
+    if has_tmux "$name"; then
+        "$TMUX_BIN" send-keys -t "$name" C-c 2>/dev/null || true
+        sleep 1
+    fi
+    if has_tmux "$name"; then
+        "$TMUX_BIN" kill-session -t "$name" || die "could not stop tmux session: $name"
+    fi
+    exec 9>&-
+    printf 'SCX session stopped; metadata preserved: %s\n' "$name"
+}
+
+cmd_delete() {
+    [[ $# -ge 1 && $# -le 2 ]] || die "usage: scx delete NAME [--force]"
+    local name=$1 force=0
+    [[ $# -eq 1 || ${2:-} == --force ]] || die "usage: scx delete NAME [--force]"
+    [[ $# -eq 2 ]] && force=1
+    validate_name "$name"
+    ensure_state_dir
+    touch_state_lock
+    local path
+    path=$(state_path "$name")
+    [[ -f "$path" ]] || die "no SCX metadata for: $name"
+    has_tmux "$name" && die "tmux session is still live; run: scx stop $name"
+    if [[ $force -eq 0 ]]; then
+        local answer
+        read -r -p "Delete SCX metadata for $name? [y/N] " answer || true
+        [[ "$answer" =~ ^[Yy]$ ]] || {
+            printf '%s\n' 'SCX metadata kept.'
+            exec 9>&-
+            return 1
+        }
+    fi
+    local wt='' base_repo='' branch=''
+    read -r wt base_repo branch < <(python3 - "$path" <<'PY'
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        d = json.load(f)
+    print(f"{d.get('worktree') or ''}\t{d.get('base_repo') or ''}\t{d.get('worktree_branch') or ''}")
+except Exception:
+    print("\t\t")
+PY
+)
+    if [[ -n "$wt" && -n "$base_repo" && -d "$wt" ]]; then
+        cleanup_worktree "$base_repo" "$wt" "$branch"
+        printf 'SCX worktree cleaned up: %s\n' "$wt"
+    fi
+    rm -f -- "$path" || die "could not delete SCX metadata: $path"
+    exec 9>&-
+    printf 'SCX metadata deleted: %s\n' "$name"
+    printf '%s\n' 'Native Codex history was not deleted.'
+}
+
+TMUX_BIN="${TMUX_BIN:-$(command -v tmux 2>/dev/null || true)}"
+[[ -n "$CODEX_BIN" ]] || die 'Codex executable not found'
+[[ -n "$TMUX_BIN" ]] || die 'tmux executable not found'
+require_cmd python3
+require_cmd flock
+
+if [[ $# -eq 0 && ! -t 0 ]]; then
+    usage
+    exit 0
+fi
+
+case "${1:-resume}" in
+    _new)
+        [[ $# -eq 5 || $# -eq 7 ]] || die 'internal new-session arguments are invalid'
+        run_new_codex "$2" "$3" "$4" "$5" "${6:-}" "${7:-}"
+        ;;
+    _run)
+        [[ $# -eq 6 ]] || die 'internal runner arguments are invalid'
+        run_codex "$2" "$3" "$4" "$5" "$6"
+        ;;
+    new)
+        shift
+        cmd_new "$@"
+        ;;
+    resume)
+        [[ $# -gt 0 ]] && shift
+        cmd_resume "$@"
+        ;;
+    --yolo|--safe|--read-only)
+        cmd_resume "$@"
+        ;;
+    attach)
+        shift
+        cmd_attach "$@"
+        ;;
+    list|ls)
+        shift
+        cmd_list "$@"
+        ;;
+    stop)
+        shift
+        cmd_stop "$@"
+        ;;
+    delete)
+        shift
+        cmd_delete "$@"
+        ;;
+    prune|clean|gc)
+        shift
+        "${HOME}/.local/bin/agent-reaper" --force "$@"
+        ;;
+    help|-h|--help)
+        usage
+        ;;
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

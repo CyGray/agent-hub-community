@@ -1,0 +1,17 @@
+.venv/
+node_modules/
+.state/
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db*
+*.log
+.env
+.env.*
+build/
+desktop/target/
+agent-harness/state/
+agent-harness/logs/
+agent-harness/worktrees/
+*.pem
+*.key

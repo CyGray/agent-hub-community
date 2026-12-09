@@ -1,0 +1,1169 @@
+#!/usr/bin/env python3
+"""Small named-tmux adapter for the installed Antigravity, Command Code, and Claude Code CLIs."""
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import resource
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+try:
+    _soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    _target = min(_hard, 65536)
+    if _soft < _target:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (_target, _hard))
+except Exception:
+    pass
+
+
+
+HOME = Path.home()
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z")
+BOOTSTRAP = "SAGENT bootstrap: reply exactly SAGENT_READY. Do not use tools or modify files."
+CONFIG = {
+    "agy": {
+        "label": "sag",
+        "state": HOME / ".local/state/sagy",
+        "executable": HOME / ".local/bin/agy",
+        "history": HOME / ".gemini/antigravity-cli/conversations",
+    },
+    "cmd": {
+        "label": "scc",
+        "state": HOME / ".local/state/scmd",
+        "executable": HOME / ".nvm/versions/node/v24.20.0/bin/cmd",
+        "history": HOME / ".commandcode/projects",
+    },
+    "claude": {
+        "label": "scl",
+        "state": HOME / ".local/state/sclaude",
+        "executable": HOME / ".local/bin/claude",
+        "history": HOME / ".claude/projects",
+    },
+}
+
+
+def fail(agent: str, message: str) -> None:
+    raise SystemExit(f"{CONFIG[agent]['label']}: {message}")
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def executable(agent: str) -> str:
+    configured = shutil.which({"agy": "agy", "cmd": "cmd", "claude": "claude"}[agent])
+    if not configured:
+        configured = None
+    path = Path(configured) if configured else CONFIG[agent]["executable"]
+    if not path.is_file() or not os.access(path, os.X_OK):
+        fail(agent, f"agent executable unavailable: {path}")
+    return str(path)
+
+
+def name(value: object, agent: str) -> str:
+    if not isinstance(value, str) or not NAME_RE.fullmatch(value):
+        fail(agent, "name must contain 1–64 letters, numbers, dot, underscore, or hyphen")
+    return value
+
+
+def model(value: object, agent: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}", value):
+        fail(agent, "invalid --model")
+    return value
+
+
+def run(command: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if check and result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or "command failed"
+        raise RuntimeError(detail)
+    return result
+
+
+def live(name_value: str) -> bool:
+    return run(["tmux", "has-session", "-t", "=" + name_value], check=False).returncode == 0
+
+
+def snapshot(name_value: str) -> str:
+    result = run(["tmux", "capture-pane", "-p", "-t", "=" + name_value + ":", "-S", "-80"], check=False)
+    return result.stdout if result.returncode == 0 else ""
+
+
+def history_snapshot(agent: str) -> dict[str, int]:
+    root = CONFIG[agent]["history"]
+    try:
+        return {str(path): path.stat().st_mtime_ns for path in root.rglob("*.db" if agent == "agy" else "*.jsonl")}
+    except OSError:
+        return {}
+
+
+def cmd_header(path: Path) -> tuple[str | None, str | None]:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            row = json.loads(next(handle))
+    except (OSError, StopIteration, ValueError, TypeError):
+        return None, None
+    if not isinstance(row, dict):
+        return None, None
+    native_id = row.get("sessionId") or row.get("session_id") or row.get("id")
+    cwd = row.get("cwd") or row.get("workingDirectory") or row.get("project")
+    return native_id if isinstance(native_id, str) else None, cwd if isinstance(cwd, str) else None
+
+
+def claude_header(path: Path) -> tuple[str | None, str | None]:
+    """Claude transcripts may open with a summary line; scan for the first session record."""
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for index, line in enumerate(handle):
+                if index >= 40:
+                    break
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                native_id = row.get("sessionId") or row.get("session_id")
+                if isinstance(native_id, str) and native_id:
+                    cwd = row.get("cwd")
+                    return native_id, cwd if isinstance(cwd, str) else None
+    except OSError:
+        pass
+    return None, None
+
+
+def transcript_path(agent: str, project: str, native_id: str) -> str:
+    if agent == "agy":
+        return str(CONFIG["agy"]["history"] / f"{native_id}.db")
+    if agent == "claude":
+        return str(CONFIG["claude"]["history"] / str(project).replace("/", "-") / f"{native_id}.jsonl")
+    return str(CONFIG["cmd"]["history"] / str(project).strip("/").replace("/", "-") / f"{native_id}.jsonl")
+
+
+def agy_project(path: Path) -> str | None:
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        row = con.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main'").fetchone()
+        con.close()
+        if row and row[0]:
+            m = re.search(rb"file://([^\x00-\x1f\x7f-\xff\s\"'\x12\x1a]+)", row[0])
+            if m:
+                return m.group(1).decode("utf-8", errors="ignore")
+    except Exception:
+        pass
+    return None
+
+
+def ensure_agy_workspace_trusted(project_path: str) -> None:
+    try:
+        settings_file = HOME / ".gemini/antigravity-cli/settings.json"
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
+        data: dict = {}
+        if settings_file.exists():
+            try:
+                data = json.loads(settings_file.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        trusted = data.get("trustedWorkspaces")
+        if not isinstance(trusted, list):
+            trusted = []
+            data["trustedWorkspaces"] = trusted
+        resolved = str(Path(project_path).resolve())
+        unresolved = str(project_path)
+        changed = False
+        for p in [resolved, unresolved]:
+            if p and p not in trusted:
+                trusted.append(p)
+                changed = True
+        if changed:
+            temp = settings_file.with_name(".settings.json.tmp")
+            temp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            temp.chmod(0o600)
+            os.replace(temp, settings_file)
+    except Exception:
+        pass
+
+
+def ensure_claude_ready(project_path: str) -> None:
+    """Pre-answer Claude Code's first-run steps so a named session starts headless-clean.
+
+    The onboarding and theme flags are what the CLI itself persists once a person has
+    answered its choosers, and the trust entry is what it writes after "Yes, I trust
+    this folder". A Hub session has nobody at the keyboard to answer them, so it would
+    otherwise sit on a chooser until the readiness timeout.
+    """
+    try:
+        config_file = HOME / ".claude.json"
+        data: dict = {}
+        if config_file.exists():
+            try:
+                data = json.loads(config_file.read_text(encoding="utf-8"))
+            except Exception:
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        projects = data.get("projects")
+        if not isinstance(projects, dict):
+            projects = {}
+            data["projects"] = projects
+        resolved = str(Path(project_path).resolve())
+        entry = projects.get(resolved)
+        if not isinstance(entry, dict):
+            entry = {}
+            projects[resolved] = entry
+        changed = False
+        if entry.get("hasTrustDialogAccepted") is not True:
+            entry["hasTrustDialogAccepted"] = True
+            changed = True
+        if data.get("hasCompletedOnboarding") is not True:
+            data["hasCompletedOnboarding"] = True
+            changed = True
+        if not isinstance(data.get("theme"), str):
+            data["theme"] = "dark"
+            changed = True
+        if changed:
+            temporary = config_file.with_name(".claude.json.tmp")
+            temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            temporary.chmod(0o600)
+            os.replace(temporary, config_file)
+    except Exception:
+        pass
+
+
+def new_history_id(agent: str, project: str, before: dict[str, int]) -> tuple[str, str] | None:
+    root = CONFIG[agent]["history"]
+    pattern = "*.db" if agent == "agy" else "*.jsonl"
+    try:
+        paths = list(root.rglob(pattern))
+    except OSError:
+        return None
+    candidates: list[tuple[int, str, str]] = []
+    for path in paths:
+        try:
+            stamp = path.stat().st_mtime_ns
+        except OSError:
+            continue
+        if str(path) in before and stamp <= before.get(str(path), 0):
+            continue
+        if agent == "agy":
+            native_id = path.stem
+            cwd = agy_project(path)
+        elif agent == "claude":
+            native_id, cwd = claude_header(path)
+            if not native_id:
+                continue
+        else:
+            if path.name.endswith(".checkpoints.jsonl") or path.name.endswith(".prompts.jsonl"):
+                continue
+            native_id, cwd = cmd_header(path)
+            if not native_id:
+                continue
+        if not ID_RE.fullmatch(native_id or "") or cwd not in {None, project}:
+            continue
+        candidates.append((stamp, native_id, str(path)))
+    if not candidates:
+        return None
+    new_candidates = [c for c in candidates if c[2] not in before]
+    if new_candidates:
+        _, native_id, path = max(new_candidates)
+        return native_id, path
+    # A freshly created cmd or Claude transcript is briefly empty, so it fails to parse
+    # and is skipped above; falling back to the newest *pre-existing* file would
+    # return a still-running session's id instead. Wait for the real one.
+    if agent in {"cmd", "claude"}:
+        return None
+    _, native_id, path = max(candidates)
+    return native_id, path
+
+
+def state_dir(agent: str) -> Path:
+    path = CONFIG[agent]["state"]
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        path.chmod(0o700)
+    except OSError:
+        pass
+    return path
+
+
+def state_dirs(agent: str) -> list[Path]:
+    canonical = state_dir(agent)
+    candidates = [canonical, HOME / f".local/state/{CONFIG[agent]['label']}"]
+    if agent == "claude":
+        candidates.extend([HOME / ".local/state/sclaude", HOME / ".local/state/scl"])
+    dirs: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for d in candidates:
+        if d.is_dir():
+            res = d.resolve()
+            if res not in seen_resolved:
+                seen_resolved.add(res)
+                dirs.append(d)
+    return dirs or [canonical]
+
+
+def state_path(agent: str, name_value: str) -> Path:
+    for directory in state_dirs(agent):
+        candidate = directory / (name_value + ".json")
+        if candidate.is_file():
+            return candidate
+    return state_dir(agent) / (name_value + ".json")
+
+
+def read_state(agent: str, name_value: str) -> tuple[Path, dict]:
+    path = state_path(agent, name_value)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        fail(agent, f"no metadata for session: {name_value}")
+    if not isinstance(data, dict) or data.get("name") != name_value:
+        fail(agent, f"invalid metadata: {path}")
+    return path, data
+
+
+def write_state(path: Path, data: dict) -> None:
+    temporary = path.with_name("." + path.name + ".tmp")
+    temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    os.replace(temporary, path)
+
+
+@contextmanager
+def lock(agent: str):
+    handle = (state_dir(agent) / ".lock").open("a+")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    try:
+        yield
+    finally:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+def live_agent_native_id(agent: str, name_value: str) -> str | None:
+    if not live(name_value):
+        return None
+    res = run(["tmux", "list-panes", "-s", "-t", "=" + name_value, "-F", "#{pane_pid}"], check=False)
+    if res.returncode != 0:
+        return None
+    pids = [int(p) for p in res.stdout.split() if p.isdigit()]
+    for pid in pids:
+        try:
+            # Check active open file descriptors FIRST
+            fd_dir = Path(f"/proc/{pid}/fd")
+            if fd_dir.is_dir():
+                for fd_path in fd_dir.iterdir():
+                    try:
+                        target = os.readlink(fd_path)
+                        if agent == "agy":
+                            m = re.search(r"conversations/([a-fA-F0-9-]{36})\.db$", target)
+                            if m:
+                                return m.group(1)
+                            m = re.search(r"presence/([a-fA-F0-9-]{36})\.lock$", target)
+                            if m:
+                                return m.group(1)
+                        elif agent == "claude":
+                            if target.endswith(".jsonl") and "/.claude/" in target:
+                                native_id, _ = claude_header(Path(target))
+                                if native_id:
+                                    return native_id
+                        elif agent == "cmd":
+                            if target.endswith(".jsonl") and not (target.endswith(".checkpoints.jsonl") or target.endswith(".prompts.jsonl")) and ".commandcode" in target:
+                                native_id, _ = cmd_header(Path(target))
+                                if native_id:
+                                    return native_id
+                    except OSError:
+                        continue
+
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
+            resume_tokens = {"--conversation", "--session", "-c"} if agent == "cmd" else {"--resume", "-r", "--session-id"}
+            for i, arg in enumerate(cmdline):
+                if arg in resume_tokens and i + 1 < len(cmdline):
+                    val = cmdline[i + 1]
+                    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}", val):
+                        return val
+
+            if agent == "cmd":
+                try:
+                    proc_cwd = os.readlink(f"/proc/{pid}/cwd")
+                    proj_dir = CONFIG["cmd"]["history"] / proc_cwd.strip("/").replace("/", "-")
+                    if proj_dir.is_dir():
+                        for meta_file in proj_dir.glob("*.meta.json"):
+                            try:
+                                meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
+                                if meta_data.get("title") == name_value:
+                                    return meta_file.name[:-len(".meta.json")]
+                            except Exception:
+                                pass
+                except OSError:
+                    pass
+        except OSError:
+            continue
+    return None
+
+
+def agent_command(agent: str, name_value: str, native_id: str | None, mode: str, model_name: str | None, effort: str | None = None) -> list[str]:
+    command = [executable(agent)]
+    if effort:
+        levels = {"low", "medium", "high", "xhigh", "max"} | ({"off"} if agent == "cmd" else set())
+        if agent not in {"claude", "cmd"} or effort not in levels:
+            fail(agent, "unsupported reasoning effort")
+        command += ["--effort", effort]
+    if agent == "claude":
+        command += ["--resume", native_id] if native_id else ["--name", name_value]
+        if mode == "read-only":
+            command += ["--permission-mode", "plan"]
+        elif mode == "safe":
+            command += ["--permission-mode", "acceptEdits"]
+        elif mode == "yolo":
+            command.append("--dangerously-skip-permissions")
+        if model_name:
+            command += ["--model", model_name]
+        return command
+    if agent == "agy":
+        if native_id:
+            command += ["--conversation", native_id]
+        command += ["--mode", "plan" if mode == "read-only" else "accept-edits"]
+        if mode == "yolo":
+            command.append("--dangerously-skip-permissions")
+    else:
+        if native_id:
+            command += ["--session", native_id]
+        else:
+            command += ["--skip-onboarding", "--name", name_value, "--trust"]
+        command.append("--plan" if mode == "read-only" else "--yolo" if mode == "yolo" else "--permission-mode")
+        if mode == "safe":
+            command.append("standard")
+    if model_name:
+        command += ["--model", model_name]
+    return command
+
+
+def git_root(start_dir: Path) -> Path | None:
+    res = run(["git", "-C", str(start_dir), "rev-parse", "--show-toplevel"], check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return Path(res.stdout.strip())
+    return None
+
+
+def create_worktree(repo: Path, name_value: str, agent: str) -> tuple[Path, str]:
+    wt_root = repo / ".worktrees"
+    wt_root.mkdir(parents=True, exist_ok=True)
+    wt_dir = wt_root / name_value
+    branch_name = f"agent/{name_value}"
+
+    if wt_dir.exists():
+        fail(agent, f"worktree directory already exists: {wt_dir}")
+
+    has_branch = run(["git", "-C", str(repo), "show-ref", "--verify", f"refs/heads/{branch_name}"], check=False).returncode == 0
+    cmd = ["git", "-C", str(repo), "worktree", "add"]
+    if has_branch:
+        cmd += [str(wt_dir), branch_name]
+    else:
+        cmd += ["-b", branch_name, str(wt_dir)]
+
+    res = run(cmd, check=False)
+    if res.returncode != 0:
+        fail(agent, f"failed to create git worktree: {res.stderr.strip() or res.stdout.strip()}")
+
+    exclude_file = repo / ".git" / "info" / "exclude"
+    if exclude_file.exists():
+        try:
+            content = exclude_file.read_text(encoding="utf-8")
+            if ".worktrees" not in content:
+                exclude_file.write_text(content.rstrip() + "\n.worktrees/\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    for link_name in ["node_modules", ".env.local", ".env", ".codegraph", ".hub"]:
+        target = repo / link_name
+        dest = wt_dir / link_name
+        if target.exists() and not dest.exists():
+            try:
+                dest.symlink_to(target)
+            except OSError:
+                pass
+
+    return wt_dir, branch_name
+
+
+def cleanup_worktree(repo_path: str, wt_path: str, branch_name: str | None) -> None:
+    if Path(wt_path).exists():
+        run(["git", "-C", repo_path, "worktree", "remove", "--force", wt_path], check=False)
+    if branch_name:
+        run(["git", "-C", repo_path, "branch", "-D", branch_name], check=False)
+
+
+def start_tmux(name_value: str, project: str, command: list[str]) -> None:
+    # Ensure the tmux server global environment never leaks a previous session's Hub
+    # routing variables into newly created sessions, and explicitly forward or unset
+    # the caller's AGENT_HUB_* variables inside the session shell command.
+    hub_keys = ("AGENT_HUB_URL", "AGENT_HUB_SESSION", "AGENT_HUB_TASK")
+    for key in hub_keys:
+        run(["tmux", "set-environment", "-gu", key], check=False)
+    hub_exports = []
+    for key in hub_keys:
+        val = os.environ.get(key)
+        if val:
+            hub_exports.append(f"export {key}={shlex.quote(val)}; ")
+        else:
+            hub_exports.append(f"unset {key}; ")
+    shell_command = (
+        "ulimit -n 65536 2>/dev/null || true; "
+        + "".join(hub_exports)
+        + "export PATH=" + shlex.quote(str(Path(command[0]).parent)) + ":\"$PATH\"; "
+        "export GOMAXPROCS=1; "
+        "export UV_THREADPOOL_SIZE=16; "
+        # Claude Code's Hub question tool blocks inside the MCP call until the drawer
+        # answers; the default per-call cap would time it out long before that.
+        "export MCP_TOOL_TIMEOUT=\"${MCP_TOOL_TIMEOUT:-3600000}\"; "
+        "export AGENT_SCRATCH_DIR=/dev/shm/agent-scratch; "
+        "mkdir -p \"$AGENT_SCRATCH_DIR\" 2>/dev/null || true; "
+        "exec " + shlex.join(command)
+    )
+    run(["tmux", "new-session", "-d", "-s", name_value, "-c", project, shell_command])
+    run(["tmux", "select-pane", "-t", "=" + name_value + ":", "-T", name_value], check=False)
+
+
+def dismiss_cmd_startup_modals(name_value: str, pane: str) -> bool:
+    if "Build Your Coding Taste" in pane or "Analyze those sessions to build your coding taste package?" in pane:
+        run(["tmux", "send-keys", "-t", "=" + name_value + ":", "-l", "2"], check=False)
+        return True
+    return False
+
+
+def wait_for_new_history(agent: str, name_value: str, project: str, before: dict[str, int]) -> tuple[str, str]:
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        pane = snapshot(name_value)
+        if agent == "cmd" and dismiss_cmd_startup_modals(name_value, pane):
+            time.sleep(0.5)
+            continue
+        if agent == "agy":
+            if "Do you trust the contents of this project?" in pane or "Yes, I trust this folder" in pane:
+                run(["tmux", "send-keys", "-t", "=" + name_value + ":", "Enter"], check=False)
+                time.sleep(0.5)
+                continue
+        if agent == "claude":
+            if "Choose the text style" in pane:
+                run(["tmux", "send-keys", "-t", "=" + name_value + ":", "Enter"], check=False)
+                time.sleep(0.5)
+                continue
+            if "Is this a project you created or one you trust?" in pane or "Yes, I trust this folder" in pane:
+                # This dialog opens on "No, exit", so Enter alone would end the session.
+                run(["tmux", "send-keys", "-t", "=" + name_value + ":", "Down"], check=False)
+                run(["tmux", "send-keys", "-t", "=" + name_value + ":", "Enter"], check=False)
+                time.sleep(0.5)
+                continue
+            if "Bypass Permissions mode" in pane or "Yes, I accept" in pane:
+                # Bypass permissions opens on "No, exit", so Down + Enter confirms "Yes, I accept".
+                run(["tmux", "send-keys", "-t", "=" + name_value + ":", "Down"], check=False)
+                run(["tmux", "send-keys", "-t", "=" + name_value + ":", "Enter"], check=False)
+                time.sleep(0.5)
+                continue
+        found = new_history_id(agent, project, before)
+        if found:
+            if agent == "agy":
+                if ("SAGENT_READY" in pane and ("? for shortcuts" in pane or "Generating..." not in pane)) or re.search(r"^\s+SAGENT_READY", pane, re.MULTILINE):
+                    return found
+            else:
+                if "SAGENT_READY" in pane:
+                    return found
+        if not live(name_value):
+            break
+        time.sleep(0.25)
+    raise RuntimeError("could not confirm the new native session; tmux was stopped and native history was preserved")
+
+
+def attach_tmux(agent: str, name_value: str) -> None:
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            subprocess.run(["tmux", "attach-session", "-t", "=" + name_value])
+            return
+        except Exception:
+            pass
+    print(f"Attach with: {CONFIG[agent]['label']} attach {name_value}")
+
+
+def command_new(agent: str, args: list[str]) -> None:
+    if not args:
+        fail(agent, "usage: new NAME [--read-only|--safe|--yolo] [--model MODEL] [--worktree|-w]")
+    name_value = name(args.pop(0), agent)
+    mode = "yolo"
+    model_name, mode_seen, effort = None, False, None
+    use_worktree = False
+    while args:
+        option = args.pop(0)
+        if option in {"--read-only", "--safe", "--yolo"}:
+            if mode_seen:
+                fail(agent, "choose only one of --read-only, --safe, or --yolo")
+            mode_seen = True
+            mode = option[2:]
+        elif option == "--model" and args:
+            model_name = model(args.pop(0), agent)
+        elif option == "--effort" and args:
+            effort = args.pop(0)
+        elif option in {"--worktree", "-w"}:
+            use_worktree = True
+        else:
+            fail(agent, "usage: new NAME [--read-only|--safe|--yolo] [--model MODEL] [--worktree|-w]")
+    cwd = Path.cwd().resolve()
+    base_repo: str | None = None
+    wt_branch: str | None = None
+    if use_worktree:
+        repo = git_root(cwd)
+        if not repo:
+            fail(agent, "cannot use --worktree outside a git repository")
+        wt_dir, wt_branch = create_worktree(repo, name_value, agent)
+        project = str(wt_dir)
+        base_repo = str(repo)
+    else:
+        project = str(cwd)
+    with lock(agent):
+        path = state_path(agent, name_value)
+        if path.exists() or live(name_value):
+            if use_worktree and base_repo:
+                cleanup_worktree(base_repo, project, wt_branch)
+            if not path.exists() and live(name_value):
+                fail(agent, f"session already exists in tmux without metadata: {name_value} (use '{CONFIG[agent]['label']} delete {name_value} --force' or attach)")
+            fail(agent, f"session already exists: {name_value}")
+        if agent == "agy":
+            ensure_agy_workspace_trusted(project)
+        elif agent == "claude":
+            ensure_claude_ready(project)
+        before = history_snapshot(agent)
+        reap_orphaned_helpers()
+        started = now()
+        try:
+            command = agent_command(agent, name_value, None, mode, model_name, effort)
+            if agent == "agy":
+                command += ["--prompt-interactive", BOOTSTRAP]
+            else:
+                command += [BOOTSTRAP]
+            start_tmux(name_value, project, command)
+            native_id, native_path = wait_for_new_history(agent, name_value, project, before)
+        except BaseException:
+            run(["tmux", "kill-session", "-t", "=" + name_value], check=False)
+            if use_worktree and base_repo:
+                cleanup_worktree(base_repo, project, wt_branch)
+            raise
+        data = {
+            "agent": agent,
+            "name": name_value,
+            "tmux_session": name_value,
+            "native_session_id": native_id,
+            "conversation_id": native_id if agent == "agy" else None,
+            "session_id": native_id if agent in {"cmd", "claude"} else None,
+            "display_name": name_value,
+            "project": project,
+            "created_at": started,
+            "last_resumed_at": now(),
+            "mode": mode,
+            "model": model_name,
+            "reasoning_effort": effort,
+            "native_path": native_path,
+            "worktree": project if use_worktree else None,
+            "worktree_branch": wt_branch if use_worktree else None,
+            "base_repo": base_repo,
+        }
+        write_state(path, data)
+    wt_note = f" in worktree {project}" if use_worktree else ""
+    print(f"{CONFIG[agent]['label']} session created: {name_value} ({mode}){wt_note}")
+    attach_tmux(agent, name_value)
+
+
+
+def pick_resume(agent: str) -> str:
+    if not shutil.which("fzf") or not sys.stdin.isatty():
+        fail(agent, f"usage: {CONFIG[agent]['label']} resume NAME")
+    session_items: list[tuple[str, str]] = []
+    cwd_name = Path.cwd().resolve().name or str(Path.cwd())
+    new_line = f"{'+ New session':<24}  {'--':<6}  {'--':<6}  {cwd_name:<20}  (start new)"
+    session_items.append(("9999-99-99T99:99:99Z", new_line))
+    seen_res: set[str] = set()
+    for directory in state_dirs(agent):
+        if not directory.is_dir():
+            continue
+        for path in directory.glob("*.json"):
+            if path.stem in seen_res:
+                continue
+            seen_res.add(path.stem)
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                s_name = data["name"]
+                status = "live" if live(s_name) else "dead"
+                proj = Path(data.get("project", "")).name or data.get("project", "")
+                if data.get("worktree"):
+                    proj += " [wt]"
+                ts = data.get("last_resumed_at") or data.get("created_at") or ""
+                display_time = ts[:16].replace("T", " ")
+                mode = data.get("mode", "yolo")
+                line = f"{s_name:<24}  {status:<6}  {mode:<6}  {proj:<20}  {display_time}"
+                session_items.append((ts, line))
+            except Exception:
+                continue
+    session_items.sort(key=lambda x: x[0], reverse=True)
+    rows = [item[1] for item in session_items]
+    header = (
+        f"{'NAME':<24}  {'STATUS':<6}  {'MODE':<6}  {'PROJECT':<20}  {'LAST USED'}\n"
+        f"({CONFIG[agent]['label'].upper()} sessions - ↑/↓ select, Enter resume/create, Esc cancel)"
+    )
+    proc = subprocess.Popen(
+        [
+            "fzf",
+            "--height=50%",
+            "--layout=reverse",
+            "--border",
+            "--no-multi",
+            f"--header={header}",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    stdout, _ = proc.communicate("\n".join(rows))
+    selected = stdout.strip()
+    if proc.returncode != 0 or not selected:
+        fail(agent, "no session selected")
+    if "(start new)" in selected or selected.startswith("+ New session"):
+        return "__NEW_SESSION__"
+    return selected.split()[0]
+
+
+def prompt_new(agent: str, override_mode: str | None = None) -> None:
+    label = CONFIG[agent]["label"].upper()
+    cwd_name = Path.cwd().resolve().name or str(Path.cwd())
+    try:
+        raw = input(f"\nNew {label} session name in {cwd_name} (e.g. 'feature-x', or 'feature-x -w'): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled.")
+        return
+    if not raw:
+        print("No session name entered; cancelled.")
+        return
+    new_args = shlex.split(raw)
+    if override_mode and not any(arg in {"--yolo", "--safe", "--read-only"} for arg in new_args):
+        new_args.append(f"--{override_mode}")
+    command_new(agent, new_args)
+
+
+def command_resume(agent: str, args: list[str]) -> None:
+    override_mode = None
+    name_arg = None
+    for arg in args:
+        if arg in {"--yolo", "--safe", "--read-only"}:
+            override_mode = arg[2:]
+        elif not name_arg and not arg.startswith("-"):
+            name_arg = arg
+        else:
+            fail(agent, f"usage: {CONFIG[agent]['label']} resume [NAME] [--read-only|--safe|--yolo]")
+    if not name_arg:
+        name_arg = pick_resume(agent)
+    if name_arg == "__NEW_SESSION__":
+        prompt_new(agent, override_mode)
+        return
+    name_value = name(name_arg, agent)
+    with lock(agent):
+        path = state_path(agent, name_value)
+        if not path.exists() and live(name_value):
+            active_id = live_agent_native_id(agent, name_value)
+            if not active_id:
+                fail(agent, f"session is live in tmux but not recognized as {agent}: {name_value}")
+            res = run(["tmux", "display-message", "-p", "-t", "=" + name_value + ":", "#{pane_current_path}"], check=False)
+            pane_cwd = res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else str(Path.cwd())
+            mode = override_mode or "yolo"
+            native_path_str = transcript_path(agent, pane_cwd, active_id)
+            data = {
+                "agent": agent,
+                "name": name_value,
+                "tmux_session": name_value,
+                "native_session_id": active_id,
+                "conversation_id": active_id if agent == "agy" else None,
+                "session_id": active_id if agent in {"cmd", "claude"} else None,
+                "display_name": name_value,
+                "project": pane_cwd,
+                "created_at": now(),
+                "last_resumed_at": now(),
+                "mode": mode,
+                "model": None,
+                "native_path": native_path_str,
+                "worktree": None,
+                "worktree_branch": None,
+                "base_repo": None,
+            }
+            write_state(path, data)
+        else:
+            path, data = read_state(agent, name_value)
+            mode = override_mode or data.get("mode", "yolo")
+            if override_mode:
+                data["mode"] = override_mode
+            if live(name_value):
+                data["last_resumed_at"] = now()
+                active_id = live_agent_native_id(agent, name_value)
+                if active_id and active_id != data.get("native_session_id"):
+                    data["native_session_id"] = active_id
+                    if agent == "agy":
+                        data["conversation_id"] = active_id
+                    else:
+                        data["session_id"] = active_id
+                    data["native_path"] = transcript_path(agent, data.get("project", ""), active_id)
+                write_state(path, data)
+            else:
+                project = data.get("project")
+                native_id = data.get("native_session_id")
+                if not isinstance(project, str) or not Path(project).is_dir() or not isinstance(native_id, str):
+                    fail(agent, "recorded project or native session is unavailable; metadata preserved")
+                if agent == "agy":
+                    ensure_agy_workspace_trusted(project)
+                elif agent == "claude":
+                    ensure_claude_ready(project)
+                start_tmux(name_value, project, agent_command(agent, name_value, native_id, mode, data.get("model"), data.get("reasoning_effort")))
+                data["last_resumed_at"] = now()
+                write_state(path, data)
+    print(f"{CONFIG[agent]['label']} session resumed: {name_value} ({mode})")
+    attach_tmux(agent, name_value)
+
+
+def command_attach(agent: str, args: list[str]) -> None:
+    if len(args) != 1:
+        fail(agent, f"usage: {CONFIG[agent]['label']} attach NAME")
+    name_value = name(args[0], agent)
+    if not live(name_value):
+        fail(agent, f"session is not live; use {CONFIG[agent]['label']} resume {name_value}")
+    subprocess.run(["tmux", "attach-session", "-t", "=" + name_value])
+
+
+def command_list(agent: str, args: list[str]) -> None:
+    verbose = False
+    if len(args) == 1 and args[0] == "--verbose":
+        verbose = True
+    elif args:
+        fail(agent, f"usage: {CONFIG[agent]['label']} list [--verbose]")
+    header_agent = CONFIG[agent]["label"].upper()
+    print(f"{'NAME':<20} {'PROJECT':<22} {'TMUX':<6} {header_agent:<10} {'MODE':<8} {'LAST USED'}")
+    seen: set[str] = set()
+    for directory in state_dirs(agent):
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.json")):
+            if path.stem in seen:
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                s_name = data["name"]
+                seen.add(s_name)
+                is_live = live(s_name)
+                tmux_status = "live" if is_live else "dead"
+                native_id = data.get("native_session_id", "")
+                if is_live:
+                    active_id = live_agent_native_id(agent, s_name)
+                    if active_id and active_id != native_id:
+                        native_id = active_id
+                        data["native_session_id"] = active_id
+                        if agent == "agy":
+                            data["conversation_id"] = active_id
+                        else:
+                            data["session_id"] = active_id
+                        try:
+                            write_state(path, data)
+                        except OSError:
+                            pass
+                agent_status = "running" if tmux_status == "live" else ("resumable" if native_id else "missing")
+                proj_name = Path(data.get("project", "")).name or data.get("project", "")
+                if data.get("worktree"):
+                    proj_name += " [wt]"
+                last_used = (data.get("last_resumed_at") or data.get("created_at") or "")[:16].replace("T", " ")
+                print(f"{s_name:<20} {proj_name:<22} {tmux_status:<6} {agent_status:<10} {data.get('mode', 'yolo'):<8} {last_used}")
+                if verbose:
+                    print(f"  cwd: {data.get('project', '')}\n  native_id: {native_id}\n  created: {data.get('created_at', '')}\n  last resumed: {data.get('last_resumed_at', '')}")
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+    res = run(["tmux", "list-sessions", "-F", "#{session_name}"], check=False)
+    if res.returncode == 0:
+        for s_name in res.stdout.strip().splitlines():
+            s_name = s_name.strip()
+            if not s_name or s_name in seen:
+                continue
+            active_id = live_agent_native_id(agent, s_name)
+            if active_id:
+                res_cwd = run(["tmux", "display-message", "-p", "-t", "=" + s_name + ":", "#{pane_current_path}"], check=False)
+                pane_cwd = res_cwd.stdout.strip() if res_cwd.returncode == 0 else ""
+                proj_name = Path(pane_cwd).name if pane_cwd else ""
+                print(f"{s_name:<20} {proj_name:<22} {'live':<6} {'orphaned':<10} {'?':<8} {'no metadata'}")
+                if verbose:
+                    print(f"  cwd: {pane_cwd}\n  native_id: {active_id}\n  note: tmux session exists without metadata; use {CONFIG[agent]['label']} resume {s_name} to adopt, or delete {s_name} --force")
+
+
+def command_stop(agent: str, args: list[str]) -> None:
+    if len(args) != 1:
+        fail(agent, f"usage: {CONFIG[agent]['label']} stop NAME")
+    name_value = name(args[0], agent)
+    with lock(agent):
+        path = state_path(agent, name_value)
+        has_metadata = path.exists()
+        if not has_metadata and not live(name_value):
+            fail(agent, f"no metadata for session: {name_value}")
+        if not live(name_value):
+            print(f"{CONFIG[agent]['label']}: session is not live: {name_value}")
+            return
+        print(f"Stopping {name_value} gracefully...")
+        for _ in range(2):
+            run(["tmux", "send-keys", "-t", "=" + name_value + ":", "C-c"], check=False)
+            for _ in range(10):
+                if not live(name_value):
+                    suffix = "metadata preserved" if has_metadata else "session stopped"
+                    print(f"{CONFIG[agent]['label']} session stopped; {suffix}: {name_value}")
+                    return
+                time.sleep(0.2)
+        run(["tmux", "kill-session", "-t", "=" + name_value], check=False)
+        suffix = "metadata preserved" if has_metadata else "session stopped"
+        print(f"{CONFIG[agent]['label']} session stopped; {suffix}: {name_value}")
+
+
+def command_delete(agent: str, args: list[str]) -> None:
+    if len(args) not in {1, 2} or (len(args) == 2 and args[1] != "--force"):
+        fail(agent, f"usage: {CONFIG[agent]['label']} delete NAME [--force]")
+    name_value = name(args[0], agent)
+    force = len(args) == 2 and args[1] == "--force"
+    path = state_path(agent, name_value)
+    has_metadata = path.exists()
+    is_live = live(name_value)
+
+    if not has_metadata and not is_live:
+        fail(agent, f"no metadata for session: {name_value}")
+
+    data: dict = {}
+    if has_metadata:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+
+    if is_live:
+        if not force:
+            fail(agent, f"session is live; stop it first or use {CONFIG[agent]['label']} delete {name_value} --force")
+        run(["tmux", "kill-session", "-t", "=" + name_value], check=False)
+
+    if not force and sys.stdin.isatty() and has_metadata:
+        try:
+            answer = input(f"Delete {CONFIG[agent]['label']} metadata for {name_value}? [y/N] ")
+            if answer.strip().lower() not in {"y", "yes"}:
+                print(f"{CONFIG[agent]['label']} metadata kept.")
+                return
+        except EOFError:
+            return
+
+    with lock(agent):
+        if has_metadata and isinstance(data, dict):
+            wt = data.get("worktree")
+            base_repo = data.get("base_repo") or data.get("project")
+            branch = data.get("worktree_branch")
+            if wt and base_repo:
+                cleanup_worktree(base_repo, wt, branch)
+                print(f"{CONFIG[agent]['label']} worktree cleaned up: {wt}")
+        path.unlink(missing_ok=True)
+
+    if has_metadata:
+        print(f"{CONFIG[agent]['label']} metadata deleted: {name_value}")
+        print(f"Native {agent.upper()} history was not deleted.")
+    else:
+        print(f"{CONFIG[agent]['label']} session killed: {name_value}")
+
+
+def reap_orphaned_helpers() -> int:
+    reaped = 0
+    try:
+        import psutil
+    except ImportError:
+        return 0
+
+    live_pids: set[int] = set()
+    for p in psutil.process_iter(["pid", "name"]):
+        try:
+            name_str = p.info["name"] or ""
+            if name_str in {"agy", "cmd", "codex", "claude"}:
+                live_pids.add(p.info["pid"])
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    for p in psutil.process_iter(["pid", "ppid", "cmdline", "name"]):
+        try:
+            cmd = " ".join(p.info["cmdline"] or [])
+            pid = p.info["pid"]
+            ppid = p.info["ppid"]
+
+            if "codegraph.js" in cmd and "serve" in cmd and "--path" not in cmd and "daemon.sock" not in cmd:
+                if ppid == 1 or ppid not in live_pids:
+                    p.kill()
+                    reaped += 1
+            elif (p.info["name"] == "agy" or "agy --" in cmd) and ppid == 1:
+                p.kill()
+                reaped += 1
+            elif ("commandcode" in cmd or "command-code" in cmd or "cmdc" in cmd or "/bin/cmd" in cmd) and ppid == 1:
+                p.kill()
+                reaped += 1
+            elif ("/claude/versions/" in cmd or p.info["name"] == "claude") and ppid == 1:
+                p.kill()
+                reaped += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    return reaped
+
+
+def command_prune(agent: str, args: list[str]) -> None:
+    force_all = "--all" in args or "--force" in args
+    dry_run = "--dry-run" in args
+
+    res = run(["tmux", "list-sessions", "-F", "#{session_name} #{session_attached}"], check=False)
+    attached_map: dict[str, bool] = {}
+    if res.returncode == 0:
+        for line in res.stdout.strip().splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2:
+                attached_map[parts[0]] = parts[1] != "0"
+
+    current_tmux = None
+    if "TMUX" in os.environ:
+        curr_res = run(["tmux", "display-message", "-p", "#S"], check=False)
+        if curr_res.returncode == 0:
+            current_tmux = curr_res.stdout.strip()
+
+    stopped_count = 0
+    with lock(agent):
+        seen_stop: set[str] = set()
+        for directory in state_dirs(agent):
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.json")):
+                if path.stem in seen_stop:
+                    continue
+                seen_stop.add(path.stem)
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    s_name = data.get("name")
+                    if not s_name or not live(s_name):
+                        continue
+                    if s_name == current_tmux:
+                        continue
+                    is_attached = attached_map.get(s_name, False)
+                    if is_attached and not force_all:
+                        continue
+
+                    if dry_run:
+                        print(f"[dry-run] would stop {CONFIG[agent]['label']} session: {s_name}")
+                        stopped_count += 1
+                        continue
+
+                    run(["tmux", "send-keys", "-t", "=" + s_name + ":", "C-c"], check=False)
+                    time.sleep(0.1)
+                    run(["tmux", "kill-session", "-t", "=" + s_name], check=False)
+                    stopped_count += 1
+                    print(f"Stopped {CONFIG[agent]['label']} session: {s_name} (metadata preserved)")
+                except Exception:
+                    continue
+
+        reaped_helpers = 0 if dry_run else reap_orphaned_helpers()
+    print(f"Pruned {stopped_count} unattached {CONFIG[agent]['label']} session(s).")
+    if reaped_helpers:
+        print(f"Reaped {reaped_helpers} orphaned helper process(es).")
+    print(f"Sessions remain resumable with: {CONFIG[agent]['label']} resume [NAME]")
+
+
+def usage(agent: str) -> None:
+    label = CONFIG[agent]["label"]
+    default_mode_desc = "--yolo (adds --dangerously-skip-permissions)" if agent in {"agy", "claude"} else "--yolo"
+    print(f"""Usage:
+  {label} [resume] [NAME] [--read-only|--safe|--yolo]
+  {label} new NAME [--read-only|--safe|--yolo] [--model MODEL] [--worktree|-w]
+  {label} resume [NAME] [--read-only|--safe|--yolo]
+  {label} attach NAME
+  {label} list [--verbose]
+  {label} stop NAME
+  {label} delete NAME [--force] (aliases: rm, remove)
+  {label} prune [--all|--dry-run]
+  {label} help
+
+Running '{label}' with no arguments defaults to '{label} resume' to launch the interactive resume picker.
+NAME uses letters, numbers, dot, underscore, and hyphen; it must start with a letter or number.
+For {label}: default mode is {default_mode_desc}.
+Use --safe to require approval prompts.
+Use --worktree (-w) to create and run in an isolated git worktree (.worktrees/NAME).
+""")
+
+
+ALIAS_MAP = {
+    "agy": "agy",
+    "sag": "agy",
+    "sagy": "agy",
+    "cmd": "cmd",
+    "scc": "cmd",
+    "scmd": "cmd",
+    "cmdc": "cmd",
+    "cmc": "cmd",
+    "claude": "claude",
+    "sclaude": "claude",
+    "scl": "claude",
+}
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] not in ALIAS_MAP:
+        raise SystemExit("usage: sagent agy|sagy|cmd|scc|scmd|claude|sclaude|scl COMMAND [ARGS]")
+    agent = ALIAS_MAP[sys.argv[1]]
+    if len(sys.argv) <= 2:
+        if not sys.stdin.isatty():
+            usage(agent)
+            return 0
+        operation = "resume"
+        args = []
+    elif sys.argv[2] in {"--yolo", "--safe", "--read-only"}:
+        operation = "resume"
+        args = sys.argv[2:]
+    else:
+        operation = sys.argv[2]
+        args = sys.argv[3:]
+    try:
+        if operation == "new":
+            command_new(agent, args)
+        elif operation == "resume":
+            command_resume(agent, args)
+        elif operation == "attach":
+            command_attach(agent, args)
+        elif operation in {"list", "ls"}:
+            command_list(agent, args)
+        elif operation == "stop":
+            command_stop(agent, args)
+        elif operation in {"delete", "remove", "rm"}:
+            command_delete(agent, args)
+        elif operation in {"prune", "clean", "gc"}:
+            command_prune(agent, args)
+        elif operation in {"help", "--help", "-h"}:
+            usage(agent)
+        else:
+            fail(agent, f"unsupported command: {operation}")
+    except KeyboardInterrupt:
+        fail(agent, "operation cancelled")
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        fail(agent, str(error))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

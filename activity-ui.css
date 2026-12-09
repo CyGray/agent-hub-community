@@ -1,0 +1,52 @@
+/* Quiet work trace beneath the conversation, using the existing theme. */
+.activity.activity-row{margin:0 0 1.2px;color:var(--muted);font-size:12px;line-height:1.4;min-width:0}
+.activity-row>summary{display:flex;align-items:center;min-height:44px;padding:2px 0;gap:7px;overflow:hidden;border-radius:4px;list-style:none;cursor:pointer;font-variant-numeric:tabular-nums}
+.activity-row>summary::-webkit-details-marker{display:none}
+.activity-row>summary::before{content:'›';display:inline-block;flex:none;font-size:12px;width:10px;color:var(--muted)}
+.activity-row[open]>summary::before{content:'⌄'}
+.activity-row>summary:hover{color:var(--ink);background:var(--hover)}
+.activity-row>summary:active{background:var(--input)}
+.activity-row .activity-icon{display:inline-flex;align-items:center;justify-content:center;flex:none;width:14px;height:14px;color:var(--muted)}
+.activity-row .activity-classification{font-weight:600;color:var(--ink);flex:none}
+.activity-row .activity-tool{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:var(--muted)}
+.activity-row[open]>summary .activity-tool{white-space:normal;overflow-wrap:anywhere}
+.activity-row .activity-failed-badge{margin-left:auto;padding:1px 6px;border-radius:999px;background:color-mix(in srgb,var(--red) 15%,transparent);color:var(--red);font-size:10px;font-weight:600}
+.activity-row .activity-count{margin-left:auto;padding:1px 6px;border-radius:999px;background:var(--input);color:var(--muted);font-size:10px;font-weight:600;flex:none}
+.activity-row .activity-failed-badge + .activity-count{margin-left:0}
+.activity-group-collapsed{display:contents}
+.activity-group-expanded{display:contents}
+.activity-group:not([open]) .activity-group-expanded{display:none}
+.activity-group[open] .activity-group-collapsed{display:none}
+.activity-history{display:flex;flex-direction:column;margin:2px 0 6px 17px;padding-left:10px;border-left:2px solid var(--line)}
+.activity-history>.activity-row{margin:0}
+.activity-row>pre{margin:2px 0 6px 17px;padding:6px 10px;border-left:2px solid var(--line);background:var(--sidebar, rgba(0,0,0,0.02));border-radius:0 6px 6px 0;font-size:11px;line-height:1.5;max-height:50dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.activity-row.activity-failed,.activity-row.activity-failed>summary{color:var(--red)}
+.activity-row.activity-failed>summary .activity-icon{color:var(--red)}
+.activity-row.activity-failed>summary{font-weight:550}
+.activity-row+article.message{margin-top:16px}
+/* A question or confirmation the agent is blocked on belongs in the conversation. */
+.prompt{max-width:100%;margin:0 0 22px;padding:14px 16px;border:1px solid var(--line);border-radius:14px;background:var(--raised)}
+.prompt-live{border-color:color-mix(in srgb,var(--yellow) 45%,var(--line));background:var(--warning-soft)}
+.prompt-head{display:flex;align-items:center;gap:8px;margin:0;color:var(--muted);font-size:10px;font-weight:650;letter-spacing:.08em;text-transform:uppercase}
+.prompt-badge{margin-left:auto;padding:2px 8px;border-radius:999px;background:var(--raised);color:var(--ink);font-size:10px;font-weight:600;letter-spacing:0;text-transform:none}
+.prompt-blocks{display:flex;flex-direction:column;gap:14px;margin:0;padding:0;list-style:none}
+.prompt-header{margin:0;color:var(--muted);font-size:11px;font-weight:600}
+.prompt-question{margin:6px 0 0;font-size:14px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.prompt-detail{margin:6px 0 0;color:var(--muted);font-size:12px;line-height:1.5}
+.prompt-choices{display:flex;flex-direction:column;gap:4px;margin:10px 0 0;padding:0;list-style:none}
+.prompt-choice{display:grid;grid-template-columns:18px minmax(0,1fr);align-items:start;gap:10px;width:100%;min-height:44px;padding:9px 10px;border:1px solid var(--line);border-radius:99px;background:var(--canvas);color:inherit;font-size:13px;text-align:left}
+button.prompt-choice{cursor:pointer}
+button.prompt-choice:hover{background:var(--hover);border-color:var(--ink)}
+button.prompt-choice:active{background:var(--input)}
+.prompt-key{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:5px;background:var(--input);color:var(--muted);font:600 10px/1 ui-monospace,SFMono-Regular,Menlo,monospace}
+.prompt-choice-body{display:flex;flex-direction:column;gap:3px;min-width:0}
+.prompt-choice-label{overflow-wrap:anywhere}
+.prompt-choice-description{color:var(--muted);font-size:11.5px;line-height:1.45}
+.prompt-picked{border-color:color-mix(in srgb,var(--green) 45%,var(--line));background:var(--success-soft)}
+.prompt-picked .prompt-key{background:var(--green);color:var(--canvas)}
+.prompt-picked .prompt-choice-label::after{content:' ✓';color:var(--green)}
+.prompt-note{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:10px 0 0;color:var(--muted);font-size:11px;line-height:1.5}
+.prompt-answer{color:var(--ink);font-size:12px}
+.prompt-link{min-height:32px;padding:4px 0;color:var(--ink);font-size:11px;text-decoration:underline;text-underline-offset:3px}
+.prompt-dismiss{margin-left:auto;color:var(--muted)}
+.prompt-dismiss:hover{color:var(--ink)}

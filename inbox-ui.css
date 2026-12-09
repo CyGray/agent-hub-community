@@ -1,0 +1,79 @@
+/* The "needs you" inbox. Reuses the app's design tokens so it follows the active theme and the
+   colorblind-aware overrides without its own palette. */
+
+/* Sidebar entry. Sits outside #nav-projects (which app.js rewrites wholesale), so it survives
+   every list render. */
+.inbox-entry{display:flex;align-items:center;gap:10px;width:100%;min-height:44px;padding:10px;margin:0 0 4px;border-radius:10px;text-align:left;font-weight:550}
+.inbox-entry:hover{background:var(--hover)}
+.inbox-entry.active{background:var(--raised);color:var(--ink);box-shadow:var(--shadow-sm,none)}
+.inbox-entry-icon{display:inline-grid;place-items:center;flex:none;width:20px;color:var(--muted)}
+.inbox-entry.has-items .inbox-entry-icon{color:var(--yellow)}
+.inbox-entry-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.inbox-count{flex:none;min-width:22px;padding:2px 7px;border-radius:9999px;background:var(--yellow);color:var(--canvas);font-size:11px;font-weight:650;text-align:center}
+.inbox-count[hidden]{display:none!important}
+
+/* The phone shows the dashboard first, so the drawer button carries the same signal. */
+#open-drawer{position:relative}
+#open-drawer.has-inbox::after{content:none}
+
+/* Clears the absolutely positioned top bar (64px desktop, 60px on a phone) the way the other
+   panels do, so the heading is not read through it. */
+.inbox{flex:1;overflow:auto;padding:76px max(24px,calc((100% - 760px)/2)) 40px}
+.inbox-head{margin-bottom:26px}
+/* The view title lives in the top bar (renderControls owns it), so the heading here names the
+   question rather than repeating the view name. */
+.inbox-head-top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px}
+.inbox h2{font-weight:550;font-size:clamp(24px,3vw,30px);letter-spacing:-.04em}
+.inbox-head-top .secondary{flex:none;min-height:36px;padding:7px 12px}
+.inbox-status{color:var(--muted);font-size:14px;line-height:1.6}
+
+.inbox-group{margin-bottom:30px}
+.inbox-group-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 4px}
+.inbox-group-label{display:flex;align-items:center;gap:8px;margin:0;color:var(--muted);font-size:10px;font-weight:650;letter-spacing:.09em;text-transform:uppercase}
+.inbox-group-count{padding:1px 7px;border-radius:9999px;background:var(--input);color:var(--ink);font-size:11px;letter-spacing:0;font-weight:650}
+.inbox-group-action{min-height:26px;padding:2px 9px;border:1px solid var(--line);border-radius:999px;background:transparent;color:var(--muted);font-size:11px;font-weight:550}
+.inbox-group-action:hover{background:var(--hover);color:var(--ink)}
+.inbox-group-hint{margin:0 0 10px;color:var(--muted);font-size:12px;line-height:1.5}
+.inbox-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.inbox-item{min-width:0;transition:opacity .15s ease}
+.inbox-item.is-busy{opacity:.55;pointer-events:none}
+.inbox-row{display:grid;grid-template-columns:20px minmax(0,1fr);align-items:start;gap:12px;width:100%;padding:12px;border:1px solid var(--line);border-radius:12px;text-align:left;background:var(--raised)}
+.inbox-row:hover{background:var(--hover)}
+.inbox-row-answer{border-color:color-mix(in srgb,var(--yellow) 35%,var(--line))}
+.inbox-row-blocked{border-color:color-mix(in srgb,var(--red) 35%,var(--line))}
+.inbox-row-review{border-color:color-mix(in srgb,var(--yellow) 42%,var(--line))}
+.inbox-row-icon{width:16px;height:16px;margin-top:3px}
+.inbox-row-main{display:flex;flex-direction:column;gap:4px;min-width:0}
+.inbox-row-top{display:flex;align-items:baseline;gap:10px;min-width:0}
+.inbox-row-title{min-width:0;flex:1;font-size:14px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.inbox-flag{flex:none;padding:1px 7px;border-radius:9999px;font-size:10px;font-weight:650;letter-spacing:.02em;white-space:nowrap}
+.inbox-flag-answer{background:var(--warning-soft);color:var(--yellow)}
+.inbox-flag-terminal{background:var(--input);color:var(--muted)}
+.inbox-flag-blocked{background:var(--danger-soft);color:var(--red)}
+.inbox-flag-review{background:var(--warning-soft);color:var(--yellow)}
+.inbox-flag-done{background:var(--success-soft);color:var(--green)}
+.inbox-row-meta{color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.inbox-row-detail{color:var(--ink);font-size:13px;line-height:1.5;overflow-wrap:anywhere}
+.inbox-options{list-style:none;display:flex;flex-wrap:wrap;gap:6px;margin:2px 0 0;padding:0}
+.inbox-options li{padding:2px 8px;border:1px solid var(--line);border-radius:6px;color:var(--muted);font-size:11px}
+.inbox-options-more{border-style:dashed}
+.inbox-clear{padding:18px 0}
+.inbox-handoff{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:6px 0 0 32px}
+.inbox-handoff button{min-height:32px;padding:5px 10px;border:1px solid var(--line);border-radius:7px;background:var(--raised);color:var(--muted);font-size:11px}
+.inbox-handoff button:hover{background:var(--hover);color:var(--ink)}
+.inbox-handoff .inbox-quick-answer{display:inline-flex;align-items:center;gap:6px;color:var(--ink);font-weight:550;max-width:260px}
+.inbox-handoff .inbox-quick-answer:hover{border-color:color-mix(in srgb,var(--yellow) 55%,var(--line))}
+.inbox-quick-key{display:inline-grid;place-items:center;flex:none;width:16px;height:16px;border-radius:4px;background:var(--input);color:var(--muted);font:600 10px/1 ui-monospace,SFMono-Regular,Menlo,monospace}
+.inbox-quick-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.inbox-handoff .inbox-mark-reviewed{margin-left:auto;color:var(--ink);font-weight:600}
+.mobile-inbox-count[hidden]{display:none!important}
+
+@media(max-width:767px){
+  .inbox{padding:70px 22px 28px}
+  .inbox-group{margin-bottom:24px}
+  .inbox-row{padding:11px 10px}
+  .inbox-row-title{white-space:normal}
+  .inbox-row-meta{white-space:normal}
+  .inbox-handoff{margin-left:28px}
+  .inbox-handoff .inbox-mark-reviewed{margin-left:0}
+}

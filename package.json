@@ -1,0 +1,6 @@
+{
+  "name": "agent-hub-community",
+  "private": true,
+  "description": "Browser test dependencies for Agent Hub Community",
+  "devDependencies": {"playwright": "^1.56.0"}
+}
