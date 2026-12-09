@@ -6,6 +6,12 @@ Agent Hub brings coding conversations, project workspaces, agent orchestration, 
 
 The Community edition includes the web dashboard, execution harness, conversation manager, native terminal runners, Go backend, MCP components, and Windows desktop client source. It is a sanitized, independent source release of Agent Hub.
 
+## Preview
+
+![Agent Hub project dashboard](docs/images/dashboard.png)
+
+*Local dashboard captured from the public edition with synthetic example projects and an empty conversation history.*
+
 ## Capabilities
 
 | Area | Included capabilities |
@@ -125,7 +131,7 @@ The repository also contains broader Python, Go and browser test source. Some in
 
 ## Release status
 
-This is an initial community source preview, not a certified production distribution. The local Python dashboard and harness startup, project registration, core API responses, and 25 focused regression tests were verified using disposable state. The broader Go suite did not complete within the verification time limit. Live provider integration, remote OAuth deployment, Windows builds, and full browser end-to-end coverage remain unverified for this edition.
+This is an initial community source preview, not a certified production distribution. The local Python dashboard and harness startup, project registration, core API responses, and 25 focused regression tests were verified using disposable state. The community CI passed both Python and Go jobs, including the Go build and selected backend tests. The full Go test suite has not been independently verified. Live provider integration, remote OAuth deployment, Windows builds, and full browser end-to-end coverage remain unverified for this edition.
 
 No production deployment settings, private project registration, session history, database contents, credentials, or client-specific automation are included. Privileged host deployment and maintenance schedules must be configured independently.
 
